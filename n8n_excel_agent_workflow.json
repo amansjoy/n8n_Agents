@@ -1,0 +1,147 @@
+{
+  "name": "NexGen Excel Data Analyst Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "excel-agent",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "1a2b3c4d-0001-0001-0001-000000000001",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 300],
+      "webhookId": "excel-agent-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ──────────────────────────────────────────────────────────\n// Node: Prepare Azure OpenAI Prompt\n// Receives: { query, excel_data (array of row objects), columns, sheet }\n// ──────────────────────────────────────────────────────────\n\nconst body = $input.first().json.body;\nconst query   = body.query   || '';\nconst data    = body.excel_data || [];\nconst columns = body.columns || (data.length ? Object.keys(data[0]) : []);\nconst sheet   = body.sheet   || 'Sales_Data';\n\nif (!query) throw new Error('Missing field: query');\nif (!data.length) throw new Error('Missing field: excel_data');\n\n// Build a compact CSV-style string (first 80 rows max to stay within token budget)\nconst MAX_ROWS = 80;\nconst sample = data.slice(0, MAX_ROWS);\nconst csvHeader = columns.join(' | ');\nconst csvRows   = sample.map(row => columns.map(c => row[c] ?? '').join(' | ')).join('\\n');\nconst csvBlock  = `${csvHeader}\\n${csvRows}`;\n\nconst truncNote = data.length > MAX_ROWS\n  ? `\\n(Showing ${MAX_ROWS} of ${data.length} rows. Full aggregates already pre-computed by Python.)` : '';\n\nconst systemPrompt = `You are an expert data analyst for NexGen Tech's 2024 sales dataset.\nYou receive tabular sales data and a user query, then respond ONLY with a single valid JSON object.\n\nJSON Response Format (choose chart_type to best fit the query):\n{\n  \"chart_type\": \"bar\" | \"line\" | \"pie\" | \"scatter\",\n  \"title\": \"Descriptive chart title\",\n  \"x_label\": \"X-axis label\",\n  \"y_label\": \"Y-axis label\",\n  \"labels\": [\"label1\", \"label2\", ...],\n  \"datasets\": [\n    { \"name\": \"Series name\", \"values\": [100, 200, 300] }\n  ],\n  \"insight\": \"1-2 sentence key finding from the data.\",\n  \"recommendation\": \"1 sentence actionable recommendation.\"\n}\n\nRules:\n- Return ONLY the JSON object. No markdown, no explanation, no backticks.\n- Use bar charts for comparisons, line for trends over time, pie for proportions, scatter for correlations.\n- Aggregate the data as needed (sum revenue, average satisfaction, etc.).\n- All monetary values should be in whole dollars (no decimals).\n- Labels should be concise (under 20 chars each).`;\n\nconst userMessage = `Sheet: ${sheet}${truncNote}\\n\\nData:\\n${csvBlock}\\n\\nUser Query: ${query}`;\n\nreturn [{\n  json: {\n    system_prompt: systemPrompt,\n    user_message:  userMessage,\n    original_query: query,\n    row_count: data.length\n  }\n}];"
+      },
+      "id": "1a2b3c4d-0002-0002-0002-000000000002",
+      "name": "Prepare Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://{{ $env.AZURE_OPENAI_RESOURCE }}.openai.azure.com/openai/deployments/{{ $env.AZURE_OPENAI_DEPLOYMENT }}/chat/completions?api-version=2024-02-15-preview",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "api-key",
+              "value": "={{ $env.AZURE_OPENAI_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": {{ JSON.stringify($json.system_prompt) }}\n    },\n    {\n      \"role\": \"user\",\n      \"content\": {{ JSON.stringify($json.user_message) }}\n    }\n  ],\n  \"max_tokens\": 1200,\n  \"temperature\": 0.1,\n  \"response_format\": { \"type\": \"json_object\" }\n}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "1a2b3c4d-0003-0003-0003-000000000003",
+      "name": "Azure OpenAI",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 300],
+      "notes": "SETUP: Set these environment variables in n8n Settings > Variables:\n  AZURE_OPENAI_RESOURCE   = your-resource-name  (e.g. my-openai-eastus)\n  AZURE_OPENAI_DEPLOYMENT = your-deployment-name (e.g. gpt-4o)\n  AZURE_OPENAI_API_KEY    = your-api-key-here"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ──────────────────────────────────────────────────────────\n// Node: Parse & Validate Azure OpenAI Response\n// ──────────────────────────────────────────────────────────\n\nconst raw = $input.first().json;\n\n// Extract text content from Azure OpenAI response\nlet content = '';\ntry {\n  content = raw.choices[0].message.content;\n} catch(e) {\n  throw new Error('Azure OpenAI returned unexpected structure: ' + JSON.stringify(raw));\n}\n\n// Strip markdown fences if present\ncontent = content.replace(/```json\\s*/gi, '').replace(/```\\s*/g, '').trim();\n\n// Parse JSON\nlet chartSpec;\ntry {\n  chartSpec = JSON.parse(content);\n} catch(e) {\n  throw new Error('Failed to parse chart JSON: ' + content.substring(0, 200));\n}\n\n// Validate required fields\nconst required = ['chart_type','title','labels','datasets'];\nfor (const field of required) {\n  if (!chartSpec[field]) throw new Error(`Missing field in chart spec: ${field}`);\n}\n\n// Normalise: ensure each dataset has a values array\nchartSpec.datasets = chartSpec.datasets.map(ds => ({\n  name:   ds.name   || 'Value',\n  values: Array.isArray(ds.values) ? ds.values.map(Number) : []\n}));\n\n// Usage stats from Azure\nconst usage = raw.usage || {};\n\nreturn [{\n  json: {\n    status:   'success',\n    chart:    chartSpec,\n    tokens_used: {\n      prompt:     usage.prompt_tokens     || 0,\n      completion: usage.completion_tokens || 0,\n      total:      usage.total_tokens      || 0\n    }\n  }\n}];"
+      },
+      "id": "1a2b3c4d-0004-0004-0004-000000000004",
+      "name": "Parse Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "1a2b3c4d-0005-0005-0005-000000000005",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1160, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ──────────────────────────────────────────────────────────\n// Error Handler – returns structured error so Python\n// can display a friendly message instead of crashing\n// ──────────────────────────────────────────────────────────\nconst err = $input.first().json;\nreturn [{\n  json: {\n    status:  'error',\n    message: err.message || 'Unknown error in n8n workflow',\n    node:    err.node    || 'unknown'\n  }\n}];"
+      },
+      "id": "1a2b3c4d-0006-0006-0006-000000000006",
+      "name": "Error Handler",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 500]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 500
+        }
+      },
+      "id": "1a2b3c4d-0007-0007-0007-000000000007",
+      "name": "Error Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1160, 500]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [{ "node": "Prepare Prompt", "type": "main", "index": 0 }]
+      ]
+    },
+    "Prepare Prompt": {
+      "main": [
+        [{ "node": "Azure OpenAI", "type": "main", "index": 0 }]
+      ]
+    },
+    "Azure OpenAI": {
+      "main": [
+        [{ "node": "Parse Response", "type": "main", "index": 0 }]
+      ]
+    },
+    "Parse Response": {
+      "main": [
+        [{ "node": "Respond to Webhook", "type": "main", "index": 0 }]
+      ]
+    },
+    "Error Handler": {
+      "main": [
+        [{ "node": "Error Response", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "timezone": "UTC"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "instanceId": "nexgen-excel-agent-v1"
+  },
+  "tags": ["excel", "azure-openai", "data-analyst", "demo"]
+}
